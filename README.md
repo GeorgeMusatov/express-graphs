@@ -1,6 +1,8 @@
+**Версия 3.62:** исправлен масштаб напряжения при экспорте общей ВАХ NDAT в Origin. [Полная история версий](VERSION_HISTORY.md).
+
 ## Скачать программу для Windows
 
-### [⬇ Скачать Экспресс графики 3.61 — EXE](https://github.com/GeorgeMusatov/express-graphs/releases/download/v3.61/v.3.61.exe)
+### [⬇ Скачать Экспресс графики 3.62 — EXE](https://github.com/GeorgeMusatov/express-graphs/releases/download/v3.62/v.3.62.exe)
 
 Нажмите ссылку, дождитесь загрузки и откройте скачанный файл. Python устанавливать не нужно.
 
