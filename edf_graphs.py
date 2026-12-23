@@ -178,7 +178,7 @@ class App:
         style.configure('Treeview',rowheight=28,font='AppBodyFont')
         style.configure('Treeview.Heading',font='AppHeadingFont')
         style.configure('TButton',padding=(9,5))
-        root.title('Экспресс графики v 3.61');fit_to_screen(root,1180,720)
+        root.title('Экспресс графики v 3.62');fit_to_screen(root,1180,720)
         self.page=ScrollablePage(root);host=self.page.content
         top=tk.Frame(host,padx=8,pady=3); top.pack(fill='x')
         self.status=tk.Label(top,text='Добавьте файлы через меню «Импорт»'); self.status.pack(side='left',padx=8)
@@ -731,6 +731,8 @@ class App:
                 rs=[r[rcol] for table in vax_tables for r in table]
                 payload['axis'][key]={'x':[0,self.next_tick(max(xs))],
                     'power':auto_bounds(ps,True),'resistance':auto_bounds(rs)}
+                if any(f['name'] in self.ndat_sources for f in payload['files'] if f['kind']=='vax'):
+                    payload['axis'][key]['voltage']=auto_bounds([r[1] for table in vax_tables for r in table])
         for loaded in (False,True):
             subset=[f for f in payload['files'] if f['kind']=='impedance' and f['loaded']==loaded]
             imp_tables=[f['table'] for f in subset]
@@ -903,7 +905,9 @@ function MakeGraph([string]$folder,[string]$shortName,[string]$longName,[array]$
         $xTitle=if($specific){'j, А/см²'}else{'I, А'}
         $axisKey=if($specific){'vaxs'}else{'vax'}
         $ab=$data.axis.$axisKey;$xFrom=[double]$ab.x[0];$xTo=[double]$ab.x[1]
-        LT(('win -a '+$g+'; page.active=1; layer.x.from='+$xFrom+'; layer.x.to='+$xTo+'; layer.x.rescale=1; layer.y.from=0.6; layer.y.to=1.15; layer.y.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=1; layer.y.showLabels=1; label -xb ('+$xTitle+'); xb.rotate=0; label -yl (E, В); yl.rotate=90;'))
+        $vmin=0.6; $vmax=1.15
+        if($data.axis.$axisKey.voltage) { $vmin=$data.axis.$axisKey.voltage[0]; $vmax=$data.axis.$axisKey.voltage[1] }
+        LT(('win -a '+$g+'; page.active=1; layer.x.from='+$xFrom+'; layer.x.to='+$xTo+'; layer.x.rescale=1; layer.y.from='+$vmin+'; layer.y.to='+$vmax+'; layer.y.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=1; layer.y.showLabels=1; label -xb ('+$xTitle+'); xb.rotate=0; label -yl (E, В); yl.rotate=90;'))
         $rightTitle=''
         if($hasRight) {
             if($vaxRightMode -eq 'power') { $rightTitle=if($specific){'P, Вт/см²'}else{'P, Вт'} }
