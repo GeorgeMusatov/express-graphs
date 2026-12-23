@@ -27,6 +27,7 @@ class LivePlot:
         self.mode=app.right_mode.get();self.im=app.im.get();self.re=app.re.get()
         self.smooth=tk.BooleanVar(value=app.smooth_resistance.get());self.window=tk.StringVar(value=app.smooth_window.get())
         self.repeat_last=tk.BooleanVar(value=True)
+        self.slopes={}
         self.fig=Figure(figsize=(8,6));self.ax=self.fig.subplots()
         self.right=self.ax.twinx() if (kind=='vax' and self.mode!='none') or kind=='bode' else None
         self.key=f'vax:{self.specific}:{self.mode}' if kind=='vax' else f'{kind}:{self.specific}:{app.imp_groups["loaded"].get()}'
@@ -90,7 +91,8 @@ class LivePlot:
         row=self.table.identify_row(event.y)
         if row and self.table.identify_column(event.x)=='#1':
             name=self.files[int(row)][0];self.checked[name]=not self.checked[name]
-            self.refresh_list();self.update();return 'break'
+            self.table.set(row,'use','☑' if self.checked[name] else '☐')
+            self.update();return 'break'
     def edit_label(self,event):
         row=self.table.identify_row(event.y)
         if not row or self.table.identify_column(event.x)=='#1':return
@@ -138,7 +140,10 @@ class LivePlot:
                 if self.mode=='resistance':
                     try:window=max(3,min(101,int(self.window.get())))
                     except ValueError:window=7
-                    self.right.plot(x,differential_resistance(x,y,window if self.smooth.get() else 0,repeat_last=self.repeat_last.get()),'--',lw=2,color=color)
+                    key=(area,window if self.smooth.get() else 0,self.repeat_last.get())
+                    if name not in self.slopes or self.slopes[name][0]!=key:
+                        self.slopes[name]=(key,differential_resistance(x,y,key[1],repeat_last=key[2]))
+                    self.right.plot(x,self.slopes[name][1],'--',lw=2,color=color)
                 active.append((label,color))
             else:
                 rows=self.app.impedance_rows(name,original)
@@ -147,8 +152,8 @@ class LivePlot:
                 if self.kind=='nyquist':
                     ax.plot(re,im,'.-',lw=2,ms=3,color=color,label=label);nyq_x.extend(re);nyq_y.extend(im)
                 else:
-                    if self.im:ax.semilogx(f,im,'-',lw=2,color=color,label=label+' −Im(Z)')
-                    if self.re:self.right.semilogx(f,re,'--',lw=2,color=color,label=label+' Re(Z)')
+                    if self.im:ax.plot(f,im,'-',lw=2,color=color,label=label+' −Im(Z)')
+                    if self.re:self.right.plot(f,re,'--',lw=2,color=color,label=label+' Re(Z)')
         if self.kind=='vax':
             ax.set_xlabel('j, А/см²' if self.specific else 'I, А');ax.set_ylabel('E, В')
             if self.key.startswith('ndat_') and ax.lines:
@@ -163,8 +168,8 @@ class LivePlot:
                         +[Line2D([],[],color='black',lw=2,ls='--')]+[Line2D([],[],color=c,lw=2,ls='--') for _,c in active]
                         +[Line2D([],[],color='none') for _ in range(n+1)])
                     labels=['U']+['']*n+['P' if self.mode=='power' else 'Ω']+['']*n+['']+[name for name,_ in active]
-                    ax.legend(handles,labels,ncol=3,fontsize=7)
-            elif active:ax.legend(fontsize=7)
+                    ax.legend(handles,labels,ncol=3,fontsize=7,loc='upper right' if n>15 else 'best')
+            elif active:ax.legend(fontsize=7,loc='upper right' if len(active)>15 else 'best')
         else:
             unit='мОм·см²' if self.specific else 'мОм'
             if self.kind=='nyquist':
@@ -183,7 +188,7 @@ class LivePlot:
             handles,labels=ax.get_legend_handles_labels()
             if self.right is not None:
                 h,l=self.right.get_legend_handles_labels();handles+=h;labels+=l
-            if handles:ax.legend(handles,labels,fontsize=7)
+            if handles:ax.legend(handles,labels,fontsize=7,loc='upper right' if len(handles)>15 else 'best')
         saved=self.app.axis_settings.get(self.key,{})
         if self.kind=='bode':
             for axis in (ax,self.right):

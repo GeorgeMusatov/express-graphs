@@ -16,16 +16,35 @@ def differential_resistance(x,y,window=7,repeat_last=True):
         elif repeat_last:result[-1]=result[-2]
         return result
     # Endpoint artifacts must not leak into the final trusted slope via the fit window.
-    trusted=max(2,n-2) if repeat_last else n
-    size=min(trusted,max(3,int(window)|1));out=[]
-    for i in range(trusted):
-        start=max(0,min(i-size//2,trusted-size));xx=x[start:start+size]-x[i];yy=y[start:start+size]
-        good=np.isfinite(xx)&np.isfinite(yy);xx=xx[good];yy=yy[good]
-        scale=np.max(np.abs(xx)) if len(xx) else 0
-        if not scale or len(np.unique(xx))<2:out.append(float('nan'));continue
-        degree=min(2,len(np.unique(xx))-1)
-        design=np.vander(xx/scale,N=degree+1,increasing=True)
-        coefficients=np.linalg.lstsq(design,yy,rcond=None)[0]
-        out.append(float(-coefficients[1]/scale))
-    if repeat_last:out.extend([out[-1]]*(n-len(out)))
-    return out
+    if repeat_last and n==3:
+        return [_local_slope(x[:2]-x[0],y[:2])]*3
+    size=min(n,max(3,int(window)|1))
+    out=np.full(n,np.nan)
+    # Solve local quadratics in small batches. Keep the lower-degree fallback
+    # for repeated currents, missing values and degenerate windows.
+    for start in range(0,n,2048):
+        centers=np.arange(start,min(start+2048,n))
+        idx=np.clip(centers-size//2,0,n-size)[:,None]+np.arange(size)
+        xx=x[idx]-x[centers,None]
+        yy=y[idx]
+        valid=np.isfinite(xx).all(axis=1)&np.isfinite(yy).all(axis=1)
+        valid&=(np.diff(np.sort(xx,axis=1),axis=1)!=0).sum(axis=1)>=2
+        if valid.any():
+            good=xx[valid]
+            scale=np.max(np.abs(good),axis=1)
+            t=good/scale[:,None]
+            design=np.stack((np.ones_like(t),t,t*t),axis=-1)
+            weights=np.linalg.pinv(design,rcond=np.finfo(float).eps*size)[:,1,:]
+            out[centers[valid]]=-np.einsum('ij,ij->i',weights,yy[valid])/scale
+        for i in np.flatnonzero(~valid):
+            out[centers[i]]=_local_slope(xx[i],yy[i])
+    return out.tolist()
+
+def _local_slope(xx,yy):
+    good=np.isfinite(xx)&np.isfinite(yy);xx=xx[good];yy=yy[good]
+    scale=np.max(np.abs(xx)) if len(xx) else 0
+    if not scale or len(np.unique(xx))<2:return float('nan')
+    degree=min(2,len(np.unique(xx))-1)
+    design=np.vander(xx/scale,N=degree+1,increasing=True)
+    coefficients=np.linalg.lstsq(design,yy,rcond=None)[0]
+    return float(-coefficients[1]/scale)

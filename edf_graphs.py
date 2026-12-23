@@ -4,7 +4,7 @@ if __name__=='__main__' and len(sys.argv)>2 and sys.argv[1]=='--fit-worker':
     run_file_job(sys.argv[2])
     raise SystemExit(0)
 
-import re, math, json, base64, subprocess, tempfile, os, gzip, hashlib, tkinter as tk
+import re, math, json, base64, os, gzip, hashlib, tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from ui_layout import ScrollablePage, InterfaceScale, fit_to_screen, ProgressAction
@@ -30,7 +30,9 @@ def channel_one(path):
 def edf_records(path):
     dp=[]; dz=[]
     for line in Path(path).read_text(encoding='latin-1',errors='replace').splitlines():
-        v=nums(line[2:]); tag=line[:2].lower()
+        tag=line[:2].lower()
+        if tag not in ('dp','dz'):continue
+        v=nums(line[2:])
         if tag=='dp' and len(v)>=2: dp.append(v[:3])
         if tag=='dz' and len(v)>=3: dz.append(v[:3])
     return dp,dz
@@ -131,10 +133,13 @@ def deriv(x,y):
         out.append((y[j]-y[i])/(x[j]-x[i]) if x[j]!=x[i] else float('nan'))
     return out
 
-class App:
+from origin_export import AxisBounds, OriginExport, build_payload
+
+class App(AxisBounds):
     def __init__(self,root):
         self.root=root; self.data=[]; self.vars=[]; self.loaded_paths=set(); self.source_paths={};self.imp_currents={};self.inductance={}
         self.closing=False
+        self.origin_export=None
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.fit_results={};self.fit_excluded={};self.fit_settings={};self.fit_window=None
         self.ndat_sources={};self.ndat_catalog={};self.import_window=None
@@ -178,7 +183,7 @@ class App:
         style.configure('Treeview',rowheight=28,font='AppBodyFont')
         style.configure('Treeview.Heading',font='AppHeadingFont')
         style.configure('TButton',padding=(9,5))
-        root.title('Экспресс графики v 3.62');fit_to_screen(root,1180,720)
+        root.title('Экспресс графики v 3.63');fit_to_screen(root,1180,720)
         self.page=ScrollablePage(root);host=self.page.content
         top=tk.Frame(host,padx=8,pady=3); top.pack(fill='x')
         self.status=tk.Label(top,text='Добавьте файлы через меню «Импорт»'); self.status.pack(side='left',padx=8)
@@ -345,6 +350,10 @@ class App:
         self.sources_toggle.configure(text=f'{"▾" if self.sources_visible else "▸"} Исходники NDAT ({count})')
     def close(self):
         if self.closing:return
+        if self.origin_export:
+            if messagebox.askyesno('Экспорт в Origin','Отменить экспорт и закрыть программу?',parent=self.root):
+                self.origin_export.cancel(close_app=True)
+            return
         self.closing=True
         if self.fit_window is not None and self.fit_window.win.winfo_exists():
             try:self.fit_window.close()
@@ -374,17 +383,20 @@ class App:
         for table in self.group_lists.values():
             children=table.get_children()
             if children:table.delete(*children)
+        counts=dict.fromkeys(self.group_lists.values(),0)
         for index,(item,var) in enumerate(zip(self.data,self.vars)):
             name,kind,_=item
             if query and query not in name.casefold():continue
             table=self.group_lists[self.file_group(item)]
+            even=('even',) if counts[table]%2==0 else ()
+            counts[table]+=1
             channel=re.search(r'Ch_(\d+)',name,re.IGNORECASE)
             info=self.ndat_catalog.get(self.source_paths.get(name,'')) if kind=='ndat_source' else None
             if kind=='ndat_source':
-                table.insert('', 'end',iid=str(index),values=(name,('Вольтметр' if info.role=='voltage' else 'Нагрузка') if info else '—',self.source_paths.get(name,'')),tags=('even',) if len(table.get_children())%2==0 else ())
+                table.insert('', 'end',iid=str(index),values=(name,('Вольтметр' if info.role=='voltage' else 'Нагрузка') if info else '—',self.source_paths.get(name,'')),tags=even)
                 continue
             result=self.fit_results.get(name)
-            tags=(folder_tag(self,table,name),)+(('even',) if len(table.get_children())%2==0 else ())
+            tags=(folder_tag(self,table,name),)+even
             table.insert('', 'end',iid=str(index),values=('—' if kind=='ndat_source' else '☑' if var.get() else '☐',name,('Вольтметр' if info.role=='voltage' else 'Нагрузка') if info else channel.group(1) if channel else '—',self.imp_currents.get(name,'—'),
                 ('Проверить' if result['warnings'] else 'Готов') if result else '—',
                 ('Да' if not result or self.inductance[name]['params']==result['params'] else 'Прежняя L') if name in self.inductance else 'Нет' if result else '—'),tags=tags)
@@ -444,8 +456,10 @@ class App:
     def mark_group(self,key,value):
         for item,var in zip(self.data,self.vars):
             if self.file_group(item)==key and item[1]!='ndat_source':var.set(value)
-        self.refresh_tables()
         table=self.group_lists[key]
+        if key!='sources':
+            for row in table.get_children():
+                table.set(row,'use','☑' if value else '☐')
         if value:table.selection_set(table.get_children())
         else:table.selection_remove(table.selection())
         if key=='ndat':
@@ -696,64 +710,30 @@ class App:
         except ValueError:
             messagebox.showerror('Неверная площадь','Введите положительную площадь образца в см².',parent=self.root)
             return None
-    def origin_payload(self,rows,area,target):
+    def export_snapshot(self,rows,area,target):
         payload={'project':target,'area':area,'right_mode':self.right_mode.get(),'bode_re':self.re.get(),'bode_im':self.im.get(),
             'export_raw':self.export_raw.get(),'export_corrected':self.export_corrected.get(),'files':[]}
+        try:window=max(3,min(101,int(self.smooth_window.get())))
+        except ValueError:window=7
+        payload['window']=window if self.smooth_resistance.get() else 0
+        payload['missing_l']=[]
         for name,kind,data in rows:
             area=self.area_for(name,payload['area'])
-            raw=[[float(v) for v in r] for r in data]
             item={'name':name,'legend_name':self.legend_labels.get(name,legend_name(name,self.source_paths.get(name))),'color':sample_color(self,name),'kind':kind,'source_path':self.source_paths.get(name,'')}
             item['area']=area;item['loaded']=self.imp_currents.get(name,0)!=0
-            if kind=='vax':
-                i=[-r[2] for r in raw];e=[r[1] for r in raw]
-                j=[v/area for v in i]
-                p=[u*v for u,v in zip(i,e)]
-                pd=[u*v for u,v in zip(j,e)]
-                omega=self.resistance(i,e)
-                rho=self.resistance(j,e)
-                item['table']=[[i[k],e[k],p[k],omega[k],j[k],pd[k],rho[k]] for k in range(len(i))]
-            else:
-                item['table']=[[r[0],r[1]*1000,r[2]*1000,r[1]*area*1000,r[2]*area*1000] for r in raw]
-                result=self.fitted_result(name);item['has_correction']=result is not None
-                if result is not None:
-                    corrected=self.impedance_rows(name,raw,correct=True)
-                    item['l']=result['params'][0]
-                    for row,(_,re,im) in zip(item['table'],corrected):row.extend([re*1000,im*1000,re*area*1000,im*area*1000])
+            item['rows']=data
+            item['ndat']=name in self.ndat_sources
+            if kind=='impedance':
+                result=self.fitted_result(name)
+                item['has_correction']=result is not None
+                if result is None:payload['missing_l'].append(name)
+                else:item['l']=float(result['params'][0])
             payload['files'].append(item)
-        def auto_bounds(values, bottom_zero=False):
-            return list(self.data_bounds(values,zero_min=bottom_zero))
-        vax_tables=[f['table'] for f in payload['files'] if f['kind']=='vax']
-        payload['axis']={}
-        if vax_tables:
-            for key,xcol,pcol,rcol in [('vax',0,2,3),('vaxs',4,5,6)]:
-                xs=[r[xcol] for table in vax_tables for r in table]
-                ps=[r[pcol] for table in vax_tables for r in table]
-                rs=[r[rcol] for table in vax_tables for r in table]
-                payload['axis'][key]={'x':[0,self.next_tick(max(xs))],
-                    'power':auto_bounds(ps,True),'resistance':auto_bounds(rs)}
-                if any(f['name'] in self.ndat_sources for f in payload['files'] if f['kind']=='vax'):
-                    payload['axis'][key]['voltage']=auto_bounds([r[1] for table in vax_tables for r in table])
-        for loaded in (False,True):
-            subset=[f for f in payload['files'] if f['kind']=='impedance' and f['loaded']==loaded]
-            imp_tables=[f['table'] for f in subset]
-            corrected_tables=[f['table'] for f in subset if f.get('has_correction')]
-            for key,recol,imcol,tables in [('imp',1,2,imp_tables),('imps',3,4,imp_tables),('imp_l',5,6,corrected_tables),('imps_l',7,8,corrected_tables)]:
-                if tables:
-                    re_values=[r[recol] for table in tables for r in table]
-                    im_values=[r[imcol] for table in tables for r in table]
-                    nyq_max=self.next_tick(max(re_values+im_values))
-                    nyq_step=self.nice_step(nyq_max)
-                    nyq_bottom=min(0,math.floor(min(im_values)/nyq_step)*nyq_step)
-                    nyq_span=self.next_tick(max(max(re_values),max(im_values)-nyq_bottom))
-                    payload['axis'][key+('_load' if loaded else '')]={'re':auto_bounds(re_values),'im':auto_bounds(im_values),
-                        'nyq':[0,nyq_span],'nyqy':[nyq_bottom,nyq_bottom+nyq_span],'step':self.nice_step(nyq_span)}
-        imp_tables=[f for f in payload['files'] if f['kind']=='impedance']
-        corrected_tables=[f for f in imp_tables if f.get('has_correction')]
-        payload['missing_l']=[f['name'] for f in payload['files'] if f['kind']=='impedance' and not f.get('has_correction')]
-        if imp_tables and not payload['export_raw'] and not payload['export_corrected']:
-            raise ValueError('В меню «Экспорт» включите хотя бы один вариант графиков IMP.')
-        if imp_tables and payload['export_corrected'] and not corrected_tables and not payload['export_raw'] and not vax_tables:
-            raise ValueError('Для экспорта с вычитанием L сначала выполните fitting. Найденных L нет.')
+        return payload
+
+    def origin_payload(self,rows,area,target):
+        payload=build_payload(self.export_snapshot(rows,area,target))
+        for item in payload['files']:item['table']=item['table'].tolist()
         return payload
 
     def show_saved_graphs(self):
@@ -762,6 +742,9 @@ class App:
     def export_rows(self):
         return [d for d,v in zip(self.data,self.vars) if d[1] in ('vax','impedance') and (self.export_all.get() or v.get())]
     def export_origin(self,view=None):
+        if self.origin_export:
+            self.origin_export.show()
+            return
         rows=self.export_rows() if view is None else []
         if not rows and not self.saved_graphs and view is None:
             messagebox.showinfo('Нет файлов','Добавьте ВАХ или IMP либо проверьте выбор файлов для экспорта.',parent=self.root);return
@@ -771,358 +754,15 @@ class App:
         if not target:return
         target=str(Path(target).resolve())
         try:
-            payload=self.origin_payload(rows if view is None else [],area,target)
+            payload=self.export_snapshot(rows,area,target)
             payload['views']=[view] if view is not None else list(self.saved_graphs.values())
         except ValueError as exc:
             messagebox.showerror('Экспорт',str(exc),parent=self.root);return
         if payload['export_corrected'] and payload['missing_l']:
             messagebox.showwarning('Для части IMP нет L','Графики с вычитанием L будут построены только для файлов с fitting. Без найденной L:\n'+'\n'.join(payload['missing_l'][:12]),parent=self.root)
-        export_tmp=tempfile.TemporaryDirectory(prefix='express_origin_')
-        data_file=Path(export_tmp.name)/'data.json'
-        try:
-            data_file.write_text(json.dumps(payload,ensure_ascii=False),encoding='utf-8')
-            ps=r'''
-$ErrorActionPreference = 'Stop'
-$bookColors=@{}
-$data = Get-Content -LiteralPath '__DATA__' -Raw -Encoding UTF8 | ConvertFrom-Json
-$project = '__PROJECT__'
-$o = New-Object -ComObject Origin.Application
-try {
-$o.Visible = $true
-$o.NewProject()
-function LT([string]$s) { [void]$o.Execute($s) }
-$programPath = [string]$o.LTStr('system.path.program$')
-$singleTemplate = Join-Path $programPath 'ORIGIN.OTP'
-$doubleTemplate = Join-Path $programPath 'DOUBLEY.OTP'
-function LTSafe([string]$s) { return ($s -replace '"','\"') }
-function OriginCd([string]$folder) {
-    $path='/' + (($folder -replace '\\','/').Trim('/'))
-    if($path -eq '/') { LT('pe_cd path:="/";') }
-    else { LT(('pe_cd path:="' + $path + '";')) }
-}
-function SetPageLongName([string]$page,[string]$name) {
-    $long=LTSafe $name
-    LT(('win -a '+$page+'; page.longname$="'+$long+'"; page.title=1;'))
-}
-function ClearAxisTitles([string]$graph,[int]$layer) {
-    LT(('win -a '+$graph+'; page.active='+$layer+'; label -r xb; label -r xt; label -r yl; label -r yr;'))
-}
-function SetColumn([string]$page,[int]$column,[string]$longName,[string]$unit,[int]$type) {
-    $ln=LTSafe $longName;$un=LTSafe $unit
-    LT(('win -a '+$page+'; wks.col'+$column+'.lname$="'+$ln+'"; wks.col'+$column+'.unit$="'+$un+'"; wks.col'+$column+'.type='+$type+';'))
-}
-function MakeBook([string]$folder,[string]$shortName,[string]$longName,[string]$kind,$rows) {
-    OriginCd $folder
-    $page=$o.CreatePage(2,$shortName,'origin')
-    SetPageLongName $page $longName
-    if($rows.Count -gt 0) {
-        $ncols=$rows[0].Count
-        LT(('win -a '+$page+'; wks.ncols='+$ncols+';'))
-        for($j=0;$j -lt $ncols;$j++) {
-            $column=@()
-            foreach($r in $rows) { $column += [double]$r[$j] }
-            [void]$o.PutWorksheet($page,$column,0,$j)
-        }
-    }
-    if($kind -eq 'vax') {
-        SetColumn $page 1 'I' 'А' 4
-        SetColumn $page 2 'E' 'В' 1
-        SetColumn $page 3 'P' 'Вт' 1
-        SetColumn $page 4 'Ω' 'Ом' 1
-        SetColumn $page 5 'j' 'А/см²' 4
-        SetColumn $page 6 'P' 'Вт/см²' 1
-        SetColumn $page 7 'Ω' 'Ом·см²' 1
-    } else {
-        SetColumn $page 1 'F' 'Гц' 4
-        SetColumn $page 2 'Re(Z)' 'мОм' 1
-        SetColumn $page 3 '−Im(Z)' 'мОм' 1
-        SetColumn $page 4 'Re(Z)' 'мОм·см²' 1
-        SetColumn $page 5 '−Im(Z)' 'мОм·см²' 1
-        if($ncols -ge 9) {
-            SetColumn $page 6 'Re(Z), L вычтена' 'мОм' 1
-            SetColumn $page 7 '−Im(Z), L вычтена' 'мОм' 1
-            SetColumn $page 8 'Re(Z), L вычтена' 'мОм·см²' 1
-            SetColumn $page 9 '−Im(Z), L вычтена' 'мОм·см²' 1
-        }
-    }
-    return $page
-}
-function Plot([string]$graph,[string]$book,[string]$xy,[int]$layer,[int]$plotType,[int]$color,[bool]$dashed) {
-    LT(('plotxy iy:=['+$book+']1!'+$xy+' plot:='+$plotType+' color:='+$color+' ogl:=['+$graph+']'+$layer+'!;'))
-    LT(('win -a '+$graph+'; page.active='+$layer+'; layer -c; layer.plot=count; set %C -w 1000;'))
-    if($dashed) { LT('set %C -d 1;') }
-    $hex=[string]$bookColors[$book]
-    if($hex){
-        $hex=$hex.TrimStart('#');$red=[Convert]::ToInt32($hex.Substring(0,2),16);$green=[Convert]::ToInt32($hex.Substring(2,2),16);$blue=[Convert]::ToInt32($hex.Substring(4,2),16)
-        LT(('set %C -c color('+$red+','+$green+','+$blue+');'))
-    }
-}
-function SetLegend([string]$graph,[array]$items,[string]$kind,[bool]$hasRight,[string]$leftTitle,[string]$rightTitle) {
-    LT(('win -a '+$graph+'; page.active=1; label -r legend;'))
-    if($hasRight) { LT(('win -a '+$graph+'; page.active=2; label -r legend;')) }
-    $lines=@()
-    if($hasRight) { $lines += ($leftTitle+"`t"+$rightTitle+"`t") } else { $lines += ($leftTitle+"`t") }
-    for($i=0;$i -lt $items.Count;$i++) {
-        $n=$i+1;$name=LTSafe ([string]$items[$i].name)
-        if($hasRight) { $lines += ('\l(1.'+$n+')'+"`t"+'\l(2.'+$n+')'+"`t"+$name) }
-        else { $lines += ('\l(1.'+$n+')'+"`t"+$name) }
-    }
-    $text=LTSafe ($lines -join '\n')
-    LT(('win -a '+$graph+'; page.active=1; label -sa -n legend "'+$text+'";'))
-}
-function MakeGraph([string]$folder,[string]$shortName,[string]$longName,[array]$items,[string]$kind,[bool]$specific,[string]$vaxRightMode='none',[bool]$withoutL=$false,[string]$suffix='') {
-    OriginCd $folder
-    $hasRight=(($kind -eq 'vax' -and $vaxRightMode -ne 'none') -or ($kind -eq 'bode' -and $data.bode_re))
-    $template=if($hasRight){$doubleTemplate}else{$singleTemplate}
-    $g=$o.CreatePage(3,$shortName,$template)
-    SetPageLongName $g $longName
-    ClearAxisTitles $g 1
-    if($hasRight) { ClearAxisTitles $g 2 }
-    $colors=@(1,2,3,4,5,6,8,9,10,12,13,14)
-    for($fileIndex=0;$fileIndex -lt $items.Count;$fileIndex++) {
-        $f=$items[$fileIndex]
-        $book=$f.book
-        $color=$colors[$fileIndex % $colors.Count]
-        if($kind -eq 'vax') {
-            $x=1;$p=3;$r=4
-            if($specific) {$x=5;$p=6;$r=7}
-            Plot $g $book (('('+$x+',2)')) 1 202 $color $false
-            if($vaxRightMode -eq 'power') { Plot $g $book (('('+$x+','+$p+')')) 2 200 $color $true }
-            if($vaxRightMode -eq 'resistance') { Plot $g $book (('('+$x+','+$r+')')) 2 200 $color $true }
-        }
-        if($kind -eq 'nyquist') {
-            $x=2;$y=3;if($specific){$x=4;$y=5};if($withoutL){$x+=4;$y+=4};Plot $g $book (('('+$x+','+$y+')')) 1 202 $color $false
-        }
-        if($kind -eq 'bode') {
-            $re=2;$im=3;if($specific){$re=4;$im=5}
-            if($withoutL){$re+=4;$im+=4}
-            if($data.bode_im) { Plot $g $book (('(1,'+$im+')')) 1 200 $color $false }
-            if($data.bode_re) { Plot $g $book (('(1,'+$re+')')) 2 200 $color $true }
-        }
-    }
-    $unit=if($specific){'мОм·см²'}else{'мОм'}
-    if($kind -eq 'vax') {
-        $xTitle=if($specific){'j, А/см²'}else{'I, А'}
-        $axisKey=if($specific){'vaxs'}else{'vax'}
-        $ab=$data.axis.$axisKey;$xFrom=[double]$ab.x[0];$xTo=[double]$ab.x[1]
-        $vmin=0.6; $vmax=1.15
-        if($data.axis.$axisKey.voltage) { $vmin=$data.axis.$axisKey.voltage[0]; $vmax=$data.axis.$axisKey.voltage[1] }
-        LT(('win -a '+$g+'; page.active=1; layer.x.from='+$xFrom+'; layer.x.to='+$xTo+'; layer.x.rescale=1; layer.y.from='+$vmin+'; layer.y.to='+$vmax+'; layer.y.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=1; layer.y.showLabels=1; label -xb ('+$xTitle+'); xb.rotate=0; label -yl (E, В); yl.rotate=90;'))
-        $rightTitle=''
-        if($hasRight) {
-            if($vaxRightMode -eq 'power') { $rightTitle=if($specific){'P, Вт/см²'}else{'P, Вт'} }
-            else { $rightTitle=if($specific){'Ω, Ом·см²'}else{'Ω, Ом'} }
-            $yb=if($vaxRightMode -eq 'power'){$ab.power}else{$ab.resistance}
-            $yFrom=[double]$yb[0];$yTo=[double]$yb[1]
-            LT(('win -a '+$g+'; page.active=2; layer.x.from='+$xFrom+'; layer.x.to='+$xTo+'; layer.x.rescale=1; layer.y.from='+$yFrom+'; layer.y.to='+$yTo+'; layer.y.rescale=1; layer.x.showAxes=0; layer.x.showLabels=0; layer.y.showAxes=2; layer.y.showLabels=2; layer2.y2.thickness=layer1.y.thickness; layer2.tickW=layer1.tickW; label -yr ('+$rightTitle+'); yr.rotate=270;'))
-        }
-        $rightLegendTitle=if($vaxRightMode -eq 'power'){'P'}else{'Ω'}
-        SetLegend $g $items $kind $hasRight 'U' $rightLegendTitle
-    }
-    if($kind -eq 'nyquist') {
-        $axisKey=if($specific){'imps'}else{'imp'};if($withoutL){$axisKey+='_l'};$axisKey+=$suffix;$nb=$data.axis.$axisKey.nyq
-        $nFrom=[double]$nb[0];$nTo=[double]$nb[1];$yb=$data.axis.$axisKey.nyqy
-        $nyFrom=[double]$yb[0];$nyTo=[double]$yb[1];$nStep=[double]$data.axis.$axisKey.step
-        LT(('win -a '+$g+'; page.active=1; layer.unit=2; layer.width=layer.height; layer.x.from='+$nFrom+'; layer.x.to='+$nTo+'; layer.x.inc='+$nStep+'; layer.x.rescale=1; layer.y.from='+$nyFrom+'; layer.y.to='+$nyTo+'; layer.y.inc='+$nStep+'; layer.y.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=1; layer.y.showLabels=1; label -xb (Re(Z), '+$unit+'); xb.rotate=0; label -yl (−Im(Z), '+$unit+'); yl.rotate=90;'))
-        SetLegend $g $items $kind $false 'Z' ''
-    }
-    if($kind -eq 'bode') {
-        $axisKey=if($specific){'imps'}else{'imp'};if($withoutL){$axisKey+='_l'};$axisKey+=$suffix;$ab=$data.axis.$axisKey
-        $imFrom=[double]$ab.im[0];$imTo=[double]$ab.im[1];$reFrom=[double]$ab.re[0];$reTo=[double]$ab.re[1]
-        if($data.bode_im) {
-            LT(('win -a '+$g+'; page.active=1; layer.x.type=2; layer.x.from=0.1; layer.x.to=50000; layer.x.rescale=1; layer.y.from='+$imFrom+'; layer.y.to='+$imTo+'; layer.y.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=1; layer.y.showLabels=1; label -xb (F, Гц); xb.rotate=0; label -yl (−Im(Z), '+$unit+'); yl.rotate=90;'))
-        } else {
-            LT(('win -a '+$g+'; page.active=1; layer.x.type=2; layer.x.from=0.1; layer.x.to=50000; layer.x.rescale=1; layer.x.showAxes=1; layer.x.showLabels=1; layer.y.showAxes=0; layer.y.showLabels=0; label -xb (F, Гц); xb.rotate=0;'))
-        }
-        if($hasRight) {
-            LT(('win -a '+$g+'; page.active=2; layer.x.type=2; layer.x.from=0.1; layer.x.to=50000; layer.x.rescale=1; layer.y.from='+$reFrom+'; layer.y.to='+$reTo+'; layer.y.rescale=1; layer.x.showAxes=0; layer.x.showLabels=0; layer.y.showAxes=2; layer.y.showLabels=2; layer2.y2.thickness=layer1.y.thickness; layer2.tickW=layer1.tickW; label -yr (Re(Z), '+$unit+'); yr.rotate=270;'))
-        }
-        $leftLegend=if($data.bode_im){'−Im(Z)'}else{'F'}
-        $rightLegend=if($data.bode_re){'Re(Z)'}else{''}
-        SetLegend $g $items $kind $hasRight $leftLegend $rightLegend
-    }
-}
-OriginCd ''
-LT('pe_mkdir folder:="Файлы" chk:=1; pe_mkdir folder:="ВАХ" chk:=1; pe_mkdir folder:="IMP" chk:=1; pe_mkdir folder:="IMP удельный" chk:=1;')
-OriginCd 'ВАХ'
-LT('pe_mkdir folder:="ВАХ" chk:=1; pe_mkdir folder:="ВАХ удельные" chk:=1;')
-foreach($folder in @('IMP','IMP удельный')) {
-    OriginCd $folder
-    if($data.export_raw) { LT('pe_mkdir folder:="Без вычитания L" chk:=1;') }
-    if($data.export_corrected) { LT('pe_mkdir folder:="С вычитанием L" chk:=1;') }
-}
-OriginCd ''
-$vax=@();$imp=@();$impL=@();$loaded=@();$loadedL=@();$index=0
-foreach($f in $data.files) {
-    $index++
-    $short=('D{0:D3}' -f $index)
-    $src=MakeBook 'Файлы' $short ([string]$f.name) ([string]$f.kind) $f.table
-    $bookColors[$src]=[string]$f.color
-    $fullName=[string]$f.name
-    $baseName=[IO.Path]::GetFileNameWithoutExtension($fullName)
-    $nameParts=$baseName -split '_'
-    $legendName=if($f.legend_name){[string]$f.legend_name}elseif($nameParts.Count -gt 2 -and $nameParts[1]){$nameParts[1]}else{$baseName}
-    $entry=[PSCustomObject]@{book=$src;name=$legendName}
-    if($f.kind -eq 'vax') {$vax+=$entry} elseif($f.loaded) {$loaded+=$entry;if($f.has_correction){$loadedL+=$entry}} else {$imp+=$entry;if($f.has_correction){$impL+=$entry}}
-}
-if($vax.Count -gt 0) {
-    MakeGraph 'ВАХ/ВАХ' 'G_VAX_P' 'ВАХ P' $vax 'vax' $false 'power'
-    MakeGraph 'ВАХ/ВАХ' 'G_VAX_R' 'ВАХ Ω' $vax 'vax' $false 'resistance'
-    MakeGraph 'ВАХ/ВАХ удельные' 'G_VAXS_P' 'ВАХ удельные P' $vax 'vax' $true 'power'
-    MakeGraph 'ВАХ/ВАХ удельные' 'G_VAXS_R' 'ВАХ удельные Ω' $vax 'vax' $true 'resistance'
-}
-if($imp.Count -gt 0 -and $data.export_raw) {
-    MakeGraph 'IMP/Без вычитания L' 'G_IMP_NYQ' 'IMP Найквист без вычитания L' $imp 'nyquist' $false
-    MakeGraph 'IMP/Без вычитания L' 'G_IMP_BODE' 'IMP Bode без вычитания L' $imp 'bode' $false
-    MakeGraph 'IMP удельный/Без вычитания L' 'G_IMPS_NYQ' 'IMP удельный Найквист без вычитания L' $imp 'nyquist' $true
-    MakeGraph 'IMP удельный/Без вычитания L' 'G_IMPS_BODE' 'IMP удельный Bode без вычитания L' $imp 'bode' $true
-}
-if($impL.Count -gt 0 -and $data.export_corrected) {
-    MakeGraph 'IMP/С вычитанием L' 'G_IMP_NYQ_L' 'IMP Найквист с вычитанием L' $impL 'nyquist' $false 'none' $true
-    MakeGraph 'IMP/С вычитанием L' 'G_IMP_BODE_L' 'IMP Bode с вычитанием L' $impL 'bode' $false 'none' $true
-    MakeGraph 'IMP удельный/С вычитанием L' 'G_IMPS_NYQ_L' 'IMP удельный Найквист с вычитанием L' $impL 'nyquist' $true 'none' $true
-    MakeGraph 'IMP удельный/С вычитанием L' 'G_IMPS_BODE_L' 'IMP удельный Bode с вычитанием L' $impL 'bode' $true 'none' $true
-}
-if($loaded.Count -gt 0 -and $data.export_raw) {
-    MakeGraph 'IMP/Без вычитания L' 'T_IMP_NYQ' 'IMP под током Найквист без вычитания L' $loaded 'nyquist' $false 'none' $false '_load'
-    MakeGraph 'IMP/Без вычитания L' 'T_IMP_BODE' 'IMP под током Bode без вычитания L' $loaded 'bode' $false 'none' $false '_load'
-    MakeGraph 'IMP удельный/Без вычитания L' 'T_IMPS_NYQ' 'IMP под током удельный Найквист без вычитания L' $loaded 'nyquist' $true 'none' $false '_load'
-    MakeGraph 'IMP удельный/Без вычитания L' 'T_IMPS_BODE' 'IMP под током удельный Bode без вычитания L' $loaded 'bode' $true 'none' $false '_load'
-}
-if($loadedL.Count -gt 0 -and $data.export_corrected) {
-    MakeGraph 'IMP/С вычитанием L' 'T_IMP_NYQ_L' 'IMP под током Найквист с вычитанием L' $loadedL 'nyquist' $false 'none' $true '_load'
-    MakeGraph 'IMP/С вычитанием L' 'T_IMP_BODE_L' 'IMP под током Bode с вычитанием L' $loadedL 'bode' $false 'none' $true '_load'
-    MakeGraph 'IMP удельный/С вычитанием L' 'T_IMPS_NYQ_L' 'IMP под током удельный Найквист с вычитанием L' $loadedL 'nyquist' $true 'none' $true '_load'
-    MakeGraph 'IMP удельный/С вычитанием L' 'T_IMPS_BODE_L' 'IMP под током удельный Bode с вычитанием L' $loadedL 'bode' $true 'none' $true '_load'
-}
-# Frozen views have their own data and independent panels; never regenerate them from current settings.
-function ViewAxis([string]$g,[int]$index,$state,$bounds,[bool]$right,[double]$left,[double]$width,[string]$kind) {
-    $xf=[double]$bounds.x[0];$xt=[double]$bounds.x[1];$yf=[double]$bounds.y[0];$yt=[double]$bounds.y[1]
-    $xs=if($state.xscale -eq 'log'){2}else{1};$ys=if($state.yscale -eq 'log'){2}else{1}
-    $show=if(-not $state.visible){0}elseif($right){2}else{1}
-    $xshow=if($right){0}else{1}
-    LT(('win -a '+$g+'; page.active='+$index+'; layer.link=0; layer.unit=1; layer.left='+$left+'; layer.top=12; layer.width='+$width+'; layer.height=72; label -r legend;'))
-    ClearAxisTitles $g $index
-    LT(('layer.x.type='+$xs+'; layer.y.type='+$ys+'; layer.x.from='+$xf+'; layer.x.to='+$xt+'; layer.y.from='+$yf+'; layer.y.to='+$yt+'; layer.x.rescale=1; layer.y.rescale=1; layer.x.showAxes='+$xshow+'; layer.x.showLabels='+$xshow+'; layer.y.showAxes='+$show+'; layer.y.showLabels='+$show+';'))
-    $xl=LTSafe ([string]$state.xlabel);$yl=LTSafe ([string]$state.ylabel)
-    if(-not $right) { LT(('label -xb ('+$xl+'); xb.rotate=0;')) }
-    if($state.visible) {
-        if($right){ LT(('label -yr ('+$yl+'); yr.rotate=270; layer.y2.thickness=layer1.y.thickness;')) }
-        else { LT(('label -yl ('+$yl+'); yl.rotate=90;')) }
-    }
-    if($kind -eq 'nyquist') {
-        $ratio=($xt-$xf)/($yt-$yf)
-        $inc=[double]$bounds.step
-        LT(('layer.x.inc='+$inc+'; layer.y.inc='+$inc+';'))
-        LT(('layer.unit=2; double vw=layer.width; double vh=layer.height; if(vw/vh>'+$ratio+') layer.width=vh*'+$ratio+'; else layer.height=vw/'+$ratio+';'))
-    }
-    foreach($coordinate in @('x','y')) {
-        $major=$bounds.major.$coordinate
-        if($null -ne $major){LT(('layer.'+$coordinate+'.inc='+[double]$major+';'))}
-        $minor=$bounds.minor.$coordinate
-        if($null -ne $minor){LT(('layer.'+$coordinate+'.minorTicks='+[int]$minor+';'))}
-    }
-}
-if($data.views.Count -gt 0) {
-    OriginCd ''; LT('pe_mkdir folder:="Сохранённые графики" chk:=1;')
-    $vi=0
-    foreach($view in $data.views) {
-        $vi++;OriginCd 'Сохранённые графики';$viewItems=@()
-        $g=$o.CreatePage(3,('SV'+$vi),$singleTemplate);SetPageLongName $g ([string]$view.name)
-        $states=@($view.left);if($null -ne $view.right){$states+=@($view.right)}
-        $panels=if($null -ne $view.zoom -and -not $view.zoom.collapsed){2}else{1};$layers=$states.Count*$panels
-        for($li=1;$li -lt $layers;$li++){LT(('win -a '+$g+'; layer -n;'))}
-        for($side=0;$side -lt $states.Count;$side++) {
-            $state=$states[$side];$refs=@();$ni=0
-            foreach($line in $state.lines) {
-                $ni++;OriginCd 'Сохранённые графики'
-                $book=$o.CreatePage(2,('V'+$vi+'S'+$side+'L'+$ni),'origin')
-                SetPageLongName $book ([string]$line.source)
-                LT(('win -a '+$book+'; wks.ncols=2;'))
-                $xx=[double[]]@($line.x | ForEach-Object {if($null -eq $_){[double]::NaN}else{[double]$_}})
-                $yy=[double[]]@($line.y | ForEach-Object {if($null -eq $_){[double]::NaN}else{[double]$_}})
-                [void]$o.PutWorksheet($book,$xx,0,0);[void]$o.PutWorksheet($book,$yy,0,1)
-                SetColumn $book 1 ([string]$state.xlabel) '' 4;SetColumn $book 2 ([string]$state.ylabel) '' 1
-                $refs+=@([PSCustomObject]@{book=$book;line=$line})
-                if($side -eq 0){$viewItems+=@([PSCustomObject]@{book=$book;name=[string]$line.label})}
-            }
-            for($panel=0;$panel -lt $panels;$panel++) {
-                $li=1+$side+$panel*$states.Count
-                $bounds=[PSCustomObject]@{x=$state.x;y=$state.y;step=$state.step;minor=$state.minor;major=$state.major}
-                if($panel -eq 1){
-                    $bounds.x=$view.zoom.x;$bounds.y=if($side -eq 0){$view.zoom.y}else{$view.zoom.right};$bounds.step=$view.zoom.step
-                    $settings=$view.zoom.minor
-                    $mx=if($null -ne $settings.zoom_x){$settings.zoom_x}else{$state.minor.x}
-                    $my=if($side -eq 0){if($null -ne $settings.zoom_y){$settings.zoom_y}else{$state.minor.y}}else{if($null -ne $settings.zoom_right){$settings.zoom_right}else{$state.minor.y}}
-                    $bounds.minor=[PSCustomObject]@{x=$mx;y=$my}
-                    $mx=if($null -ne $view.zoom.major.zoom_x){$view.zoom.major.zoom_x}else{$state.major.x}
-                    $my=if($side -eq 0){$view.zoom.major.zoom_y}else{$view.zoom.major.zoom_right}
-                    $bounds.major=[PSCustomObject]@{x=$mx;y=$my}
-                }
-                foreach($ref in $refs) {
-                    $line=$ref.line;$type=if($line.marker -and $line.marker -ne 'None'){202}else{200}
-                    Plot $g $ref.book '(1,2)' $li $type 1 ($line.dash -ne '-')
-                    $hex=([string]$line.color).TrimStart('#');$red=[Convert]::ToInt32($hex.Substring(0,2),16);$green=[Convert]::ToInt32($hex.Substring(2,2),16);$blue=[Convert]::ToInt32($hex.Substring(4,2),16)
-                    LT(('set %C -c color('+$red+','+$green+','+$blue+'); set %C -w '+([double]$line.width*500)+';'))
-                }
-                $left=if($panels -eq 1){12}elseif($panel -eq 0){9}else{63}
-                $width=if($panels -eq 1){70}else{29}
-                ViewAxis $g $li $state $bounds ($side -eq 1) $left $width ([string]$view.kind)
-                if($panel -eq 0 -and $side -eq 0){
-                    $legend=@();$n=0;foreach($ref in $refs){$n++;$legend+=('\l('+$n+') '+[string]$ref.line.label)}
-                    $text=LTSafe ($legend -join '\n');LT(('label -sa -n legend "'+$text+'";'))
-                }
-            }
-        }
-    }
-}
-# Rebuild the saved VAX table legend using both axes.
-foreach($viewIndex in 0..($data.views.Count-1)) {
-    if($data.views.Count -eq 0){break}
-    $view=$data.views[$viewIndex]
-    if($view.kind -eq 'vax' -and $null -ne $view.right){
-        $items=@($view.left.lines | ForEach-Object {[PSCustomObject]@{name=[string]$_.label}})
-        $rightTitle=([string]$view.right.ylabel -split ',')[0]
-        SetLegend ('SV'+($viewIndex+1)) $items 'vax' $true 'U' $rightTitle
-    }
-}
-[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($project)) | Out-Null
-[void]$o.Run()
-[void]$o.Save($project)
-function FindProject() {
-    $candidates=@($project,[IO.Path]::ChangeExtension($project,'.opj'),($project+'.opju'),($project+'.opj'))
-    foreach($p in $candidates) { if(Test-Path -LiteralPath $p) { return $p } }
-    return $null
-}
-$found=$null
-for($i=0;$i -lt 60 -and $null -eq $found;$i++) { Start-Sleep -Milliseconds 500; $found=FindProject }
-if(-not $found) { throw ('Origin не создал файл проекта по адресу: ' + $project) }
-Write-Output ('SAVED=' + $found)
-} finally {
-    try { $o.CanClose = $true; [void]$o.Exit() } catch {}
-}
-'''
-            ps=ps.replace('__DATA__',str(data_file).replace("'","''")).replace('__PROJECT__',target.replace("'","''"))
-            script_file=Path(export_tmp.name)/'export.ps1'
-            script_file.write_text(ps,encoding='utf-8-sig')
-            result=subprocess.run(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(script_file)],capture_output=True,text=True,timeout=180)
-            if result.returncode!=0: raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Origin не смог создать проект')
-            requested_path=Path(target).resolve()
-            candidates=[requested_path,requested_path.with_suffix('.opj'),Path(str(requested_path)+'.opju'),Path(str(requested_path)+'.opj')]
-            project_path=next((p for p in candidates if p.exists()),None)
-            if project_path is None:
-                saved_lines=[line[6:].strip() for line in result.stdout.splitlines() if line.startswith('SAVED=')]
-                if saved_lines: project_path=Path(saved_lines[-1])
-            if project_path is None or not project_path.exists():
-                raise RuntimeError('Origin сообщил об успешном сохранении, но файл не найден.\nПроверьте, что папка доступна для записи.')
-            os.startfile(str(project_path.parent))
-            messagebox.showinfo('Экспорт завершён',f'Проект Origin создан:\n{project_path}\n\nПапка с файлом открыта.',parent=self.root)
-        except Exception as exc:
-            messagebox.showerror('Ошибка экспорта в Origin',str(exc),parent=self.root)
-        finally:
-            try:data_file.unlink()
-            except OSError:pass
-            export_tmp.cleanup()
+        self.origin_export=OriginExport(self,payload)
+        self.origin_export.start()
+
     def edit_file_labels(self,key):
         from tkinter import simpledialog
         indices=[int(i) for i in self.group_lists[key].selection()]
@@ -1152,32 +792,6 @@ Write-Output ('SAVED=' + $found)
     def show_z(self,mode):
         from live_plot import LivePlot
         return LivePlot(self,mode)
-    def nice_bounds(self,low,high,log=False):
-        if not math.isfinite(low) or not math.isfinite(high):return 0,1
-        if low>high:low,high=high,low
-        if low==high:
-            pad=abs(low)*.05 if low else 1
-            low-=pad;high+=pad
-        if log:
-            low=max(low,1e-12); high=max(high,low*10)
-            return 10**(math.floor(math.log10(low))-1),10**math.ceil(math.log10(high))
-        step=self.nice_step(high-low); lo=math.floor(low/step)*step; hi=math.ceil(high/step)*step
-        if high>0 and hi<=high: hi+=step
-        return lo,hi
-    def data_bounds(self,values,zero_min=False):
-        values=[float(v) for v in values if math.isfinite(float(v))]
-        if not values:return 0,1
-        low,high=min(values),max(values)
-        span=high-low if high!=low else max(abs(high)*.1,1e-12)
-        lo=low-.05*span;hi=high+.05*span
-        if low>=0:lo=max(0,lo)
-        if zero_min:lo=0
-        return self.nice_bounds(lo,hi)
-    def nice_step(self,span):
-        span=max(abs(span),1e-12);step=10**math.floor(math.log10(span/5));q=(span/5)/step
-        return (1 if q<1.5 else 2 if q<3.5 else 5 if q<7.5 else 10)*step
-    def next_tick(self,value):
-        step=self.nice_step(value);return (math.floor(value/step)+1)*step
     def fmt(self,value):
         if abs(value)>=100:return f'{value:.0f}'
         if abs(value)>=1:return f'{value:.3f}'.rstrip('0').rstrip('.')
@@ -1189,7 +803,7 @@ Write-Output ('SAVED=' + $found)
         panel=tk.Frame(host,padx=6,pady=4);panel.pack(fill='x')
         def add(label,value):
             tk.Label(panel,text=label).pack(side='left',padx=(5,2));e=tk.Entry(panel,width=10);e.insert(0,self.fmt(value));e.pack(side='left',padx=2);return e
-        fig.canvas.draw();xmin,xmax=x_default if x_default else self.nice_bounds(*ax.get_xlim(),log=ax.get_xscale()=='log')
+        xmin,xmax=x_default if x_default else self.nice_bounds(*ax.get_xlim(),log=ax.get_xscale()=='log')
         ymin,ymax=y_left_default if y_left_default else self.nice_bounds(*ax.get_ylim(),log=ax.get_yscale()=='log')
         xmin,xmax=saved.get('x',[xmin,xmax]);ymin,ymax=saved.get('y',[ymin,ymax])
         ax.set_xlim(xmin,xmax);ax.set_ylim(ymin,ymax)
@@ -1217,7 +831,7 @@ Write-Output ('SAVED=' + $found)
         horizontal=ttk.Scrollbar(plot_frame,orient='horizontal',command=viewport.xview)
         horizontal.pack(side='bottom',fill='x');viewport.pack(fill='both',expand=True)
         viewport.configure(xscrollcommand=horizontal.set)
-        canvas=FigureCanvasTkAgg(fig,master=viewport);canvas.draw()
+        canvas=FigureCanvasTkAgg(fig,master=viewport);canvas.draw_idle()
         plot_widget=canvas.get_tk_widget()
         item=viewport.create_window(0,0,anchor='nw',window=plot_widget)
         win.plot_min_width=0;win.plot_viewport=viewport

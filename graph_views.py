@@ -12,7 +12,10 @@ from plot_styles import minor_ticks,major_ticks
 from ui_layout import ScrollablePage
 
 def axis_state(axis):
-    def values(data):return [float(v) if np.isfinite(v) else None for v in np.asarray(data,float)]
+    def values(data):
+        array=np.asarray(data,float)
+        if np.isfinite(array).all():return array.tolist()
+        return np.where(np.isfinite(array),array,None).tolist()
     legend=axis.get_legend();ticks=axis.get_xticks()
     return {'x':list(axis.get_xlim()),'y':list(axis.get_ylim()),'xlabel':axis.get_xlabel(),
         'step':float(ticks[1]-ticks[0]) if len(ticks)>1 else 1.,
@@ -74,7 +77,8 @@ class GraphTools:
         ttk.Label(win.plot_host,textvariable=self.status,padding=(7,2)).pack(fill='x',before=win.plot_body)
         self.selector=RectangleSelector(right if right is not None else ax,self.selected,useblit=False,button=[1],minspanx=5,minspany=5,spancoords='pixels',interactive=False)
         self.selector.set_active(False)
-        self.cids=[fig.canvas.mpl_connect('motion_notify_event',self.hover),fig.canvas.mpl_connect('draw_event',lambda e:self.pixels.clear())]
+        self.background=None
+        self.cids=[fig.canvas.mpl_connect('motion_notify_event',self.hover),fig.canvas.mpl_connect('draw_event',self.invalidate_hover)]
         win.graph_tools=self
         self.apply_minor_settings()
     def apply_minor_settings(self):
@@ -264,38 +268,58 @@ class GraphTools:
         if self.right is not None:self.right.set_position(self.ax.get_position())
         self.fig.canvas.draw_idle()
     def clear_notes(self):
+        self.invalidate_hover()
         # A live redraw has already removed annotations from the primary axes.
         for note in self.notes.values():
             try:note.remove()
             except (ValueError,NotImplementedError):pass
         self.notes={}
+    def invalidate_hover(self,event=None):
+        self.pixels.clear()
+        self.background=None
+        for note in self.notes.values():note.set_visible(False)
+
+    def visible_points(self,axis):
+        if axis not in self.pixels:
+            parts=[]
+            for index,line in enumerate(axis.lines):
+                if not line.get_visible():continue
+                xy=line.get_xydata()
+                px=line.get_transform().transform(xy)
+                keep=(px[:,0]>=axis.bbox.x0)&(px[:,0]<=axis.bbox.x1)&(px[:,1]>=axis.bbox.y0)&(px[:,1]<=axis.bbox.y1)
+                if keep.any():parts.append(np.column_stack((px[keep],xy[keep],np.full(keep.sum(),index))))
+            self.pixels[axis]=np.vstack(parts) if parts else np.empty((0,5))
+        return self.pixels[axis]
+
     def hover(self,event):
+        if self.selector.active:return
         if time.monotonic()-self.last<.04:return
         self.last=time.monotonic();best=None;distance=14**2
         for axis in [self.ax,self.right]+self.zoom_axes:
             if axis is None or not axis.bbox.contains(event.x,event.y):continue
-            for line in axis.lines:
-                if not line.get_visible():continue
-                if line not in self.pixels:
-                    xy=np.c_[line.get_xdata(),line.get_ydata()].astype(float)
-                    self.pixels[line]=(xy,line.get_transform().transform(xy))
-                xy,px=self.pixels[line]
-                if not len(px):continue
-                valid=np.isfinite(px).all(axis=1)&(px[:,0]>=axis.bbox.x0)&(px[:,0]<=axis.bbox.x1)&(px[:,1]>=axis.bbox.y0)&(px[:,1]<=axis.bbox.y1)
-                distances=np.where(valid,np.sum((px-[event.x,event.y])**2,axis=1),np.inf)
-                i=int(np.argmin(distances))
-                if distances[i]<distance:distance=distances[i];best=(axis,line,xy[i])
+            points=self.visible_points(axis)
+            if not len(points):continue
+            distances=(points[:,0]-event.x)**2+(points[:,1]-event.y)**2
+            i=int(np.argmin(distances))
+            if distances[i]<distance:
+                distance=distances[i]
+                best=(axis,axis.lines[int(points[i,4])],points[i,2:4])
         changed=False
         for note in self.notes.values():
             if note.get_visible():note.set_visible(False);changed=True
         if best:
             axis,line,point=best
-            if axis not in self.notes:self.notes[axis]=axis.annotate('',xy=point,xytext=(12,15),textcoords='offset points',bbox=dict(boxstyle='round',fc='white',alpha=.95),zorder=100,fontsize=9)
+            if axis not in self.notes:self.notes[axis]=axis.annotate('',xy=point,xytext=(12,15),textcoords='offset points',bbox=dict(boxstyle='round',fc='white',alpha=.95),zorder=100,fontsize=9,animated=True)
             note=self.notes[axis];note.xy=point
             note.set_position((-180 if event.x>axis.bbox.x1-200 else 12,-60 if event.y>axis.bbox.y1-80 else 15))
             note.set_text(f"{getattr(line,'_sample',line.get_label())}\n{axis.get_xlabel() or self.ax.get_xlabel()}: {point[0]:.7g}\n{axis.get_ylabel()}: {point[1]:.7g}")
             note.set_visible(True);changed=True
-        if changed:self.fig.canvas.draw_idle()
+        if changed:
+            canvas=self.fig.canvas
+            if self.background is None:self.background=canvas.copy_from_bbox(self.fig.bbox)
+            canvas.restore_region(self.background)
+            if best:axis.draw_artist(note)
+            canvas.blit()
 
 def open_saved(app,view):
     fig=Figure(figsize=(10,6));ax=fig.subplots();fill_axis(ax,view['left'])
