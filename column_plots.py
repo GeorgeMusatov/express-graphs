@@ -13,10 +13,15 @@ FREQ = 'Частота F, Гц'
 REAL = 'Re(Z), мОм'
 
 
+def fixed_times(rows):
+    return np.asarray([r[3] if len(r)>3 else np.nan for r in rows], dtype=float)
+
+
 def preset(app, kind, by_index=False):
     ocv = kind == 'ocv'
-    labels = (TIME, 'E, В') if ocv else (INDEX if by_index else 'F, Гц', REAL)
-    title = 'OCV · E(t)' if ocv else ('IMP · Re по номеру точки' if by_index else 'IMP · Re(F)')
+    labels = (TIME, 'E, В') if ocv else (INDEX if by_index else TIME, REAL)
+    title = 'OCV · E(t)' if ocv else ('IMP · Re по номеру точки' if by_index else 'IMP · Re(t)')
+    missing = []
     series, selected = [], set()
     for (name, group, rows), enabled in zip(app.data, app.vars):
         if group != kind or not rows:
@@ -26,11 +31,22 @@ def preset(app, kind, by_index=False):
             xy[:, 1] *= 1000
             if by_index:
                 xy[:, 0] = np.arange(1, len(rows) + 1)
+            else:
+                xy[:, 0] = fixed_times(rows)
+                valid = np.isfinite(xy[:, 0])
+                if not valid.all():
+                    missing.append(f'{name} — {int((~valid).sum())} из {len(rows)}')
+                if not valid.any():
+                    continue
         series.append((name, kind, xy))
         if enabled.get():
             selected.add(name)
-    return LivePlot(app, kind, series=series, selected=selected, labels=labels,
-                    title=title, points=not (ocv or by_index))
+    if missing:
+        messagebox.showwarning('Re(t)', 'Точки без времени не показаны. Все точки доступны по номеру.\n'
+                               + '\n'.join(missing), parent=app.root)
+        if not selected:
+            return
+    return LivePlot(app, kind, series=series, selected=selected, labels=labels, title=title)
 
 
 def number(value):
@@ -155,6 +171,10 @@ def tables_for(app, item):
         labels.extend(f'{key} · столбец {j+1}' for j in range(3, width))
         table = columns(labels, values)
         if key == 'dz' and width >= 3:
+            if kind == 'fixed' and len(rows) == len(data):
+                times = fixed_times(data)
+                if np.isfinite(times).any():
+                    table[TIME] = times
             table[REAL] = values[:, 1] * 1000
             table['−Im(Z), мОм'] = values[:, 2] * 1000
         if key == 'dp' and kind == 'vax' and len(rows) == len(data):
@@ -246,7 +266,9 @@ class ColumnDialog:
             box['values'] = labels
         self.x.set(next((k for k in labels if k == FREQ or '[freq]' in k.lower() or k.startswith('Время ')), labels[1] if len(labels)>2 else INDEX))
         self.y.set(REAL if REAL in labels else next((k for k in labels if k == VOLT or '[vf]' in k.lower()), labels[min(2, len(labels)-1)]))
-        self.points.set(self.items[self.file.current()][1] == 'fixed' and REAL in table)
+        if self.items[self.file.current()][1] == 'fixed' and REAL in table:
+            self.x.set(next((k for k in labels if k.startswith('Время ')), INDEX))
+        self.points.set(False)
         self.preview.delete(*self.preview.get_children())
         ids = [str(i) for i in range(len(labels))]
         self.preview.configure(columns=ids)

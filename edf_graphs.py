@@ -27,14 +27,23 @@ def channel_one(path):
     if candidate.is_file():return candidate
     return next((p for p in path.parent.iterdir() if p.name.casefold()==name.casefold()),None)
 
-def edf_records(path):
+def edf_records(path,with_times=False):
     dp=[]; dz=[]
+    pending=False
     for line in Path(path).read_text(encoding='latin-1',errors='replace').splitlines():
         tag=line[:2].lower()
+        if pending and tag=='te':
+            fields=line[2:].split()
+            try:stamp=float(fields[0].replace(',','.'))
+            except (ValueError,IndexError):stamp=None
+            if stamp is not None and math.isfinite(stamp):dz[-1].append(stamp)
+        pending=False
         if tag not in ('dp','dz'):continue
         v=nums(line[2:])
         if tag=='dp' and len(v)>=2: dp.append(v[:3])
-        if tag=='dz' and len(v)>=3: dz.append(v[:3])
+        if tag=='dz' and len(v)>=3:
+            dz.append(v[:3])
+            pending=with_times
     return dp,dz
 
 def impedance_type(rows):
@@ -79,7 +88,11 @@ def read_measurement(path):
     else:raise ValueError('Неизвестный тип таблицы DTA.')
     if not set(keys)<=set(columns):raise ValueError('В DTA отсутствуют столбцы '+', '.join(sorted(set(keys)-set(columns))))
     indices=[columns.index(k) for k in keys]
-    rows=[];currents=[]
+    rows=[];currents=[];times=[]
+    time_col=columns.index(time) if time in columns else None
+    units=lines[i+2].lstrip('\t').split('\t')
+    time_unit=units[time_col].strip().lower() if time_col is not None and time_col<len(units) else ''
+    seconds={'s':1,'sec':1,'ms':.001,'min':60,'h':3600,'':1}.get(time_unit)
     for n,line in enumerate(lines[i+3:],i+4):
         fields=line.strip().split('\t')
         if not fields[0].isdigit():
@@ -90,17 +103,24 @@ def read_measurement(path):
             if not all(map(math.isfinite,row)):raise ValueError
         except (ValueError,IndexError):raise ValueError(f'Некорректная строка DTA {n}.')
         if kind=='impedance':
+            try:stamp=float(fields[time_col].replace(',','.'))*seconds
+            except (IndexError,ValueError,TypeError):stamp=None
+            times.append(stamp)
             if 'idc' in keys:currents.append(row.pop())
             row[2]*=-1
         rows.append(row)
     if not rows:raise ValueError('Пустая таблица DTA.')
     if kind=='impedance':kind=impedance_type(rows)
+    if kind=='fixed':
+        for row,stamp in zip(rows,times):
+            if stamp is not None and math.isfinite(stamp):row.append(stamp)
     return kind,rows,round(-median(currents or [0])) if kind=='impedance' else None
 
 def read_edf(path):
-    dp,dz=edf_records(path)
+    dp,dz=edf_records(path,with_times=True)
     kind=measurement_type(path,dp,dz)
-    if kind in ('impedance','fixed'):return kind,dz
+    if kind=='fixed':return kind,dz
+    if kind=='impedance':return kind,[r[:3] for r in dz]
     if kind=='ocv':return kind,dp
     if kind=='vax':
         source=channel_one(path)
@@ -189,7 +209,7 @@ class App(AxisBounds):
         style.configure('Treeview',rowheight=28,font='AppBodyFont')
         style.configure('Treeview.Heading',font='AppHeadingFont')
         style.configure('TButton',padding=(9,5))
-        root.title('Экспресс графики v 4.0');fit_to_screen(root,1180,720)
+        root.title('Экспресс графики v 4.01');fit_to_screen(root,1180,720)
         self.page=ScrollablePage(root);host=self.page.content
         top=tk.Frame(host,padx=8,pady=3); top.pack(fill='x')
         self.status=tk.Label(top,text='Добавьте файлы через меню «Импорт»'); self.status.pack(side='left',padx=8)
@@ -231,9 +251,9 @@ class App(AxisBounds):
             if key=='ocv':ttk.Button(region,text='Показать E(t)',command=self.show_ocv).pack(anchor='w',pady=4)
             if key=='fixed':
                 bar=ttk.Frame(region);bar.pack(fill='x',pady=4)
-                ttk.Button(bar,text='Показать Re(F)',command=lambda:self.show_fixed()).pack(side='left')
+                ttk.Button(bar,text='Показать Re(t)',command=lambda:self.show_fixed()).pack(side='left')
                 ttk.Button(bar,text='Re по номеру точки',command=lambda:self.show_fixed(True)).pack(side='left',padx=5)
-                ttk.Label(region,text='При одной частоте точки Re(F) лежат на вертикали.',foreground='#435670').pack(anchor='w')
+                ttk.Label(region,text='Время прибора в секундах · Re(Z) в мОм',foreground='#435670').pack(anchor='w')
             if key=='other':ttk.Button(region,text='График по столбцам…',command=lambda:self.show_columns('other')).pack(anchor='w',pady=4)
             tools=tk.Frame(region);tools.pack(fill='x')
             ttk.Button(tools,text='Выбрать все',command=lambda k=key:self.mark_group(k,True)).pack(side='left',padx=2,pady=3)
