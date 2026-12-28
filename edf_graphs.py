@@ -37,13 +37,14 @@ def edf_records(path):
         if tag=='dz' and len(v)>=3: dz.append(v[:3])
     return dp,dz
 
+def impedance_type(rows):
+    frequencies=[r[0] for r in rows]
+    return 'fixed' if math.isclose(min(frequencies),max(frequencies),rel_tol=1e-6,abs_tol=1e-12) else 'impedance'
+
 def measurement_type(path,dp,dz):
     tokens=re.split(r'[_\s]+',Path(path).stem.upper())
-    if any(t in tokens for t in ('OCV','RES')):return 'other'
-    if dz:
-        frequencies=[r[0] for r in dz]
-        if len(frequencies)<2 or math.isclose(min(frequencies),max(frequencies),rel_tol=1e-6,abs_tol=1e-12):return 'other'
-        return 'impedance'
+    if dz:return impedance_type(dz)
+    if dp and 'OCV' in tokens:return 'ocv'
     if dp and any(t in tokens for t in ('VAX','ВАХ')):return 'vax'
     return 'other'
 
@@ -66,9 +67,10 @@ def read_measurement(path):
     columns=lines[i+1].lower().split()
     time='time' if 'time' in columns else 't'
     if table=='ZCURVE':
-        kind='impedance';keys=['freq','zreal','zimag','idc']
+        kind='impedance';keys=['freq','zreal','zimag']
+        if 'idc' in columns:keys.append('idc')
     elif table=='OCVCURVE':
-        kind='other';keys=[time,'vf']
+        kind='ocv';keys=[time,'vf']
     elif tag=='CORPOT' or 'OCV' in Path(path).stem.upper().split('_'):
         kind='ocv';keys=[time,'vf']
     elif 'im' in columns:
@@ -88,17 +90,18 @@ def read_measurement(path):
             if not all(map(math.isfinite,row)):raise ValueError
         except (ValueError,IndexError):raise ValueError(f'Некорректная строка DTA {n}.')
         if kind=='impedance':
-            currents.append(row.pop())
+            if 'idc' in keys:currents.append(row.pop())
             row[2]*=-1
         rows.append(row)
     if not rows:raise ValueError('Пустая таблица DTA.')
-    if kind=='impedance' and len({r[0] for r in rows})<2:kind='other'
-    return kind,rows,round(-median(currents)) if kind=='impedance' else None
+    if kind=='impedance':kind=impedance_type(rows)
+    return kind,rows,round(-median(currents or [0])) if kind=='impedance' else None
 
 def read_edf(path):
     dp,dz=edf_records(path)
     kind=measurement_type(path,dp,dz)
-    if kind=='impedance':return kind,dz
+    if kind in ('impedance','fixed'):return kind,dz
+    if kind=='ocv':return kind,dp
     if kind=='vax':
         source=channel_one(path)
         if source is None:raise ValueError('Для ВАХ требуется файл Ch_1 того же измерения в этой папке.')
@@ -178,12 +181,15 @@ class App(AxisBounds):
         menu.add_cascade(label='Экспорт',menu=export_menu)
         processing.add_command(label='Fitting и вычитание L…',command=self.open_fitting)
         menu.add_cascade(label='Обработка',menu=processing)
+        advanced=tk.Menu(menu,tearoff=False)
+        advanced.add_command(label='График по столбцам…',command=self.show_columns)
+        menu.add_cascade(label='Расширенный режим',menu=advanced)
         self.interface_scale.menu(menu);root.configure(menu=menu)
         style=ttk.Style(root)
         style.configure('Treeview',rowheight=28,font='AppBodyFont')
         style.configure('Treeview.Heading',font='AppHeadingFont')
         style.configure('TButton',padding=(9,5))
-        root.title('Экспресс графики v 3.63');fit_to_screen(root,1180,720)
+        root.title('Экспресс графики v 4.0');fit_to_screen(root,1180,720)
         self.page=ScrollablePage(root);host=self.page.content
         top=tk.Frame(host,padx=8,pady=3); top.pack(fill='x')
         self.status=tk.Label(top,text='Добавьте файлы через меню «Импорт»'); self.status.pack(side='left',padx=8)
@@ -211,7 +217,7 @@ class App(AxisBounds):
         ttk.Checkbutton(right_area,text='Вычитать L во всех IMP с найденными параметрами',variable=self.subtract_l,command=self.on_subtract_l_changed).pack(anchor='w',padx=4,pady=4)
         notebook=ttk.Notebook(right_area);notebook.pack(fill='both',expand=True)
         self.notebook=notebook;self.group_regions={};self.group_titles={}
-        for key,title in [('vax','VAX · EDF / DTA'),('ndat','VAX · NDAT'),('imp','IMP'),('loaded','IMP под током'),('other','Другие')]:
+        for key,title in [('vax','VAX · EDF / DTA'),('ndat','VAX · NDAT'),('imp','IMP'),('loaded','IMP под током'),('ocv','OCV'),('fixed','IMP · 1 частота'),('other','Другие')]:
             if key in ('vax','ndat'):
                 region=ttk.Frame(self.vax_notebook,padding=4);self.vax_notebook.add(region,text=title)
             else:
@@ -222,7 +228,13 @@ class App(AxisBounds):
                 ttk.Label(region,text='Готовые ВАХ для построения',foreground='#526173').pack(anchor='w',pady=(0,3))
             if key in self.imp_groups:
                 tk.Checkbutton(region,text='Строить эту группу',variable=self.imp_groups[key],command=lambda k=key:self.select_imp_group(k)).pack(anchor='w')
-            if key=='other':ttk.Button(region,text='Показать OCV из DTA',command=self.show_ocv).pack(anchor='w',pady=4)
+            if key=='ocv':ttk.Button(region,text='Показать E(t)',command=self.show_ocv).pack(anchor='w',pady=4)
+            if key=='fixed':
+                bar=ttk.Frame(region);bar.pack(fill='x',pady=4)
+                ttk.Button(bar,text='Показать Re(F)',command=lambda:self.show_fixed()).pack(side='left')
+                ttk.Button(bar,text='Re по номеру точки',command=lambda:self.show_fixed(True)).pack(side='left',padx=5)
+                ttk.Label(region,text='При одной частоте точки Re(F) лежат на вертикали.',foreground='#435670').pack(anchor='w')
+            if key=='other':ttk.Button(region,text='График по столбцам…',command=lambda:self.show_columns('other')).pack(anchor='w',pady=4)
             tools=tk.Frame(region);tools.pack(fill='x')
             ttk.Button(tools,text='Выбрать все',command=lambda k=key:self.mark_group(k,True)).pack(side='left',padx=2,pady=3)
             ttk.Button(tools,text='Снять выбор',command=lambda k=key:self.mark_group(k,False)).pack(side='left',padx=2,pady=3)
@@ -233,7 +245,7 @@ class App(AxisBounds):
             table=ttk.Treeview(viewport,columns=('use','file','channel','current','fit','applied'),show='headings',height=9,selectmode='extended')
             for col,title,width in [('use','✓',36),('file','Файл',240 if key=='vax' else 300),('channel','Канал',60),('current','Ток, А',66),('fit','Фит',85),('applied','L вычтена',90)]:
                 table.heading(col,text=title);table.column(col,width=width,minwidth=width if col!='file' else 150,stretch=col=='file',anchor='w' if col=='file' else 'center')
-            if key in ('vax','ndat','other'):table.configure(displaycolumns=('use','file','channel'))
+            if key not in self.imp_groups:table.configure(displaycolumns=('use','file','channel'))
             if key=='ndat':table.heading('channel',text='Канал / тип');table.column('channel',width=105)
             table.tag_configure('even',background='#f0f4f8')
             table.bind('<Button-1>',lambda e,t=table:self.table_click(e,t))
@@ -468,7 +480,7 @@ class App(AxisBounds):
     def file_group(self,item):
         if item[1]=='ndat_source':return 'sources'
         if item[0] in self.ndat_sources:return 'ndat'
-        if item[1] in ('other','ocv'):return 'other'
+        if item[1] in ('other','ocv','fixed'):return item[1]
         return 'vax' if item[1]=='vax' else ('loaded' if self.imp_currents.get(item[0],0)!=0 else 'imp')
     def select_imp_group(self,key):
         if self.imp_groups[key].get():self.imp_groups['loaded' if key=='imp' else 'imp'].set(False)
@@ -775,17 +787,15 @@ class App(AxisBounds):
             if label is None:break
             if label.strip():self.legend_labels[name]=label.strip()
     def show_ocv(self):
-        selected=[(name,rows) for (name,kind,rows),v in zip(self.data,self.vars) if kind=='ocv' and v.get()]
-        if not selected:return messagebox.showinfo('OCV','Отметьте файлы OCV формата DTA.',parent=self.root)
-        fig=Figure(figsize=(9,6),layout='constrained');ax=fig.subplots()
-        for name,rows in selected:
-            line,=ax.plot(*zip(*rows),label=self.legend_labels.get(name,legend_name(name,self.source_paths.get(name))))
-            line._sample=name
-        ax.set(xlabel='Время, с',ylabel='E, В');ax.grid(alpha=.25);ax.legend(fontsize=8)
-        win=self.open_figure(fig,ax,axis_key='ocv')
-        from graph_views import GraphTools
-        win.graph_tools=GraphTools(self,win,fig,ax,None,'ocv')
-        return win
+        from column_plots import preset
+        return preset(self,'ocv')
+    def show_fixed(self,by_index=False):
+        from column_plots import preset
+        return preset(self,'fixed',by_index)
+    def show_columns(self,group=None):
+        if not self.data:return messagebox.showinfo('График по столбцам','Сначала добавьте файлы через меню «Импорт».',parent=self.root)
+        from column_plots import ColumnDialog
+        return ColumnDialog(self,group)
     def show_vax(self):
         from live_plot import LivePlot
         return LivePlot(self,'vax')

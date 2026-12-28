@@ -22,7 +22,7 @@ def axis_state(axis):
         'minor':copy.deepcopy(getattr(axis,'_minor_counts',{})),
         'major':copy.deepcopy(getattr(axis,'_major_steps',{})),
         'legend':{'labels':[t.get_text() for t in legend.get_texts()],'ncol':legend._ncols,
-            'handles':[{'color':to_hex(h.get_color(),keep_alpha=True),'width':h.get_linewidth(),'dash':h.get_linestyle()} for h in legend.legend_handles]} if legend else None,
+            'handles':[{'color':to_hex(h.get_color(),keep_alpha=True),'width':h.get_linewidth(),'dash':h.get_linestyle(),'marker':h.get_marker()} for h in legend.legend_handles]} if legend else None,
         'ylabel':axis.get_ylabel(),'xscale':axis.get_xscale(),'yscale':axis.get_yscale(),
         'visible':axis.yaxis.get_visible(),'lines':[{'x':values(l.get_xdata()),
         'y':values(l.get_ydata()),'color':to_hex(l.get_color()),'width':l.get_linewidth(),
@@ -39,7 +39,7 @@ def fill_axis(axis,state):
     for coordinate,step in state.get('major',{}).items():major_ticks(axis,coordinate,step)
     for coordinate,count in state.get('minor',{}).items():minor_ticks(axis,coordinate,count)
     if state.get('legend'):
-        legend=state['legend'];handles=[Line2D([],[],color=h['color'],lw=h['width'],ls=h['dash']) for h in legend['handles']]
+        legend=state['legend'];handles=[Line2D([],[],color=h['color'],lw=h['width'],ls=h['dash'],marker=h.get('marker','None')) for h in legend['handles']]
         axis.legend(handles,legend['labels'],ncol=legend['ncol'],fontsize=7)
 
 class GraphTools:

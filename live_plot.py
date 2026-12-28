@@ -13,15 +13,16 @@ from signal_math import differential_resistance
 from plot_styles import legend_name as short_name,sample_color,folder_tag
 
 class LivePlot:
-    def __init__(self,app,kind):
+    def __init__(self,app,kind,*,series=None,selected=None,labels=None,title=None,points=False):
         self.app=app;self.kind=kind;self.win=None
+        self.labels=labels;self.points=points
         filekind='vax' if kind=='vax' else 'impedance'
-        selected={d[0] for d,v in app.selected(filekind)}
+        if series is None:selected={d[0] for d,v in app.selected(filekind)}
         if not selected:
             messagebox.showinfo('Нет файлов','Отметьте хотя бы один файл нужной группы.',parent=app.root);return
-        self.files=[d for d in app.data if d[1]==filekind and app.enabled_file(d)]
+        self.files=series if series is not None else [d for d in app.data if d[1]==filekind and app.enabled_file(d)]
         self.checked={d[0]:d[0] in selected for d in self.files}
-        self.specific=app.specific_vax.get() if kind=='vax' else app.specific_imp.get()
+        self.specific=False if labels else (app.specific_vax.get() if kind=='vax' else app.specific_imp.get())
         self.area=app.area() if self.specific else 1
         if self.area is None:return
         self.mode=app.right_mode.get();self.im=app.im.get();self.re=app.re.get()
@@ -32,6 +33,7 @@ class LivePlot:
         self.right=self.ax.twinx() if (kind=='vax' and self.mode!='none') or kind=='bode' else None
         self.key=f'vax:{self.specific}:{self.mode}' if kind=='vax' else f'{kind}:{self.specific}:{app.imp_groups["loaded"].get()}'
         if kind=='vax' and app.active_vax_group()=='ndat':self.key='ndat_'+self.key
+        if labels:self.key='|'.join((kind,*labels))
         self.draw()
         app.current_figure_key=self.key
         self.win=app.open_figure(self.fig,self.ax,self.right,y_left_default=self.ax.get_ylim(),x_default=self.ax.get_xlim())
@@ -39,8 +41,9 @@ class LivePlot:
         self.win.controller=self
         self.controls()
         from graph_views import GraphTools
-        self.tools=GraphTools(app,self.win,self.fig,self.ax,self.right,kind)
-        if kind!='vax':app.impedance_plot_refreshers.append((self.win,self.update))
+        if title:self.win.title(title)
+        self.tools=GraphTools(app,self.win,self.fig,self.ax,self.right,kind,title)
+        if kind in ('bode','nyquist'):app.impedance_plot_refreshers.append((self.win,self.update))
         app.interface_scale.apply_widgets(self.win)
     def controls(self):
         self.panel=ttk.LabelFrame(self.win.plot_body,text='Кривые на этом графике',padding=5)
@@ -73,7 +76,7 @@ class LivePlot:
         scroll=ttk.Scrollbar(self.list_frame,orient='vertical',command=self.table.yview);scroll.grid(row=0,column=1,sticky='ns')
         horizontal=ttk.Scrollbar(self.list_frame,orient='horizontal',command=self.table.xview);horizontal.grid(row=1,column=0,sticky='ew')
         self.table.configure(yscrollcommand=scroll.set,xscrollcommand=horizontal.set)
-        if self.kind!='vax':
+        if self.kind in ('bode','nyquist'):
             ttk.Checkbutton(self.panel,text='Вычитать L во всех IMP',variable=self.app.subtract_l,command=self.app.on_subtract_l_changed).pack(anchor='w',pady=5)
         self.table.bind('<Button-1>',self.click)
         self.table.bind('<Double-Button-1>',self.edit_label)
@@ -131,7 +134,9 @@ class LivePlot:
         for index,(name,kind,original) in enumerate(self.files):
             if not self.checked[name]:continue
             color=sample_color(self.app,name);label=self.app.legend_labels.get(name,short_name(name,self.app.source_paths.get(name)))
-            if self.kind=='vax':
+            if self.labels:
+                ax.plot(original[:,0],original[:,1],'.' if self.points else '.-',ms=5 if self.points else 3,lw=1.6,color=color,label=label)
+            elif self.kind=='vax':
                 area=self.app.area_for(name,self.area) if self.specific else 1
                 x=np.array([-r[2]/area for r in original]);y=np.array([r[1] for r in original])
                 ax.plot(x,y,'.-',ms=2,lw=2,color=color,label=label)
@@ -154,7 +159,11 @@ class LivePlot:
                 else:
                     if self.im:ax.plot(f,im,'-',lw=2,color=color,label=label+' −Im(Z)')
                     if self.re:self.right.plot(f,re,'--',lw=2,color=color,label=label+' Re(Z)')
-        if self.kind=='vax':
+        if self.labels:
+            ax.set(xlabel=self.labels[0],ylabel=self.labels[1])
+            ax.ticklabel_format(useOffset=False)
+            if ax.lines:ax.legend(fontsize=8,loc='upper right' if len(ax.lines)>15 else 'best')
+        elif self.kind=='vax':
             ax.set_xlabel('j, А/см²' if self.specific else 'I, А');ax.set_ylabel('E, В')
             if self.key.startswith('ndat_') and ax.lines:
                 ax.set_ylim(*self.app.data_bounds([v for line in ax.lines for v in line.get_ydata()]))
