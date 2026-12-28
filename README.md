@@ -2,7 +2,7 @@
 
 ## Скачать программу для Windows
 
-### [⬇ Скачать Экспресс графики 3.62 — EXE](https://github.com/GeorgeMusatov/express-graphs/releases/download/v3.62/v.3.62.exe)
+### [⬇ Скачать Экспресс графики 4.0 — EXE](https://github.com/GeorgeMusatov/express-graphs/releases/download/v4.0/Express-Graphs-4.0.exe)
 
 Нажмите ссылку, дождитесь загрузки и откройте скачанный файл. Python устанавливать не нужно.
 
